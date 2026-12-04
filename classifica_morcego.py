@@ -1,7 +1,26 @@
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    precision_score, recall_score, f1_score,
+    average_precision_score, roc_auc_score, confusion_matrix,
+    classification_report, precision_recall_curve
+)
 import re
+
+SEED = 0
+MAX_ITER = 10          # número máximo de iterações de enriquecimento
+K_POS = 3              # máximo de gêneros positivos aceitos por iteração
+K_NEG = 30             # máximo de gêneros negativos aceitos por iteração
+LIM_POS = 0.30         # P média mínima do gênero para ser candidato a positivo
+LIM_POS_MIN = 0.15     # P mínima entre os organismos do gênero (consistência)
+LIM_NEG = 0.02         # P média máxima do gênero para ser candidato a negativo
+TOL_QUEDA = 0.02       # queda tolerada de AUC-PR na validação
+PACIENCIA = 2          # iterações consecutivas sem novos positivos antes de parar
+N_NEG_FACEIS = 1500
+rng = np.random.default_rng(SEED)
 
 # Leitura dos dados
 wpc = np.loadtxt("wpc50.dat")
@@ -10,32 +29,17 @@ with open("Names.txt", encoding="utf-8") as f:
     nomes = [linha.strip() for linha in f if linha.strip()]
 
 assert wpc.shape[0] == len(nomes), f"Linhas {wpc.shape[0]} | nomes: {len(nomes)}"
-
-df = pd.DataFrame(wpc, index=nomes)
-print(df.shape)
-print(df.head())
-
-#Normalização dos dados
-scaler = StandardScaler()
-wpc_norm = scaler.fit_transform(wpc)
-
-df_norm = pd.DataFrame(wpc_norm, index=nomes)
-print("\n\nDados Normalizados:")
-print(df_norm.mean(axis=0)[:5])
-print(df_norm.std(axis=0)[:5])
-
-##grupo supervisado
-# extrair genero
+nomes_arr = np.array(nomes)
+print("Dados:", wpc.shape)
 
 def genero(nome):
     return re.split(r"[ _]", nome.strip())[0].capitalize()
 
-print("\n\ngêneros mais frequentes:")
 generos = pd.Series([genero(n) for n in nomes])
-print(generos.value_counts().head(30))   # gêneros mais frequentes no dataset
+grupos = generos.values
 
-# busca
-print("\n\nBusca por gêneros de morcegos:")
+##grupo supervisado
+# extrair generos
 generos_morcegos = {
     "Myotis", "Rhinolophus", "Pteropus", "Pipistrellus", "Tadarida", "Murina",
     "Plecotus", "Vespertilio", "Artibeus", "Pteronotus", "Eptesicus",
@@ -43,32 +47,26 @@ generos_morcegos = {
     "Hypsugo", "Lasiurus", "Chalinolobus", "Corynorhinus",
     "Anoura", "Carollia", "Desmodus", "Brachyphylla", "Saccopteryx",
     "Rhinophylla", "Tonatia", "Lophostoma", "Micronycteris", "Sturnira",
-    "Vampyrum", "Mystacina",
+    "Vampyrum", "Mystacina"
 }
 
-mask_morcego = generos.isin(generos_morcegos).values
-print("Positivos encontrados:", mask_morcego.sum())
-print(generos[mask_morcego].value_counts())
-print("\n\n")
+morcegos_avaliacao = {
+    "Miniopterus", "Molossus", "Eidolon", "Nycteris", "Megaderma", "Rhinopoma",
+    "Noctilio", "Mormoops", "Phyllostomus", "Glossophaga", "Cloeotis", "Nyctimene",
+    "Macroglossus", "Eonycteris", "Kerivoula", "Scotophilus", "Barbastella",
+    "Otonycteris", "Aselliscus", "Coleura", "Taphozous", "Cheiromeles", "Mops",
+    "Chaerephon", "Hylonycteris", "Leptonycteris", "Platalina", "Trachops",
+    "Macrotus", "Diphylla", "Diaemus", "Lonchophylla", "Pygoderma", "Uroderma",
+}
 
-print("\n\nOutros gêneros de morcegos:")
-print([n for n in nomes if "Myotis" in n][:10])
-
-# com pandas (df tem os nomes como índice)
-print(df.index[df.index.str.contains("bat", case=False)])
-
-# vetor para guardar se é ou não morcego
-y = np.full(len(nomes), -1)      # -1 = não rotulado
-y[mask_morcego] = 1
-
-# mamíferosd, eles podem ser usados como negativos difíceis, pois são relativamente próximos dos morcegos
+# mamíferos, eles podem ser usados como negativos difíceis, pois são relativamente próximos dos morcegos
 negativos_mamiferos = {
     # roedores
     "Rattus", "Mus", "Peromyscus", "Apodemus", "Tamias",
     # primatas
     "Macaca", "Lepilemur", "Microcebus", "Trachypithecus", "Rhinopithecus", "Chlorocebus",
     # musaranhos (insetívoros, parentes relativamente próximos dos morcegos)
-    "Crocidura",
+    "Crocidura", "Mogera", "Uropsilus", "Episoriculus",
     # carnívoros
     "Canis", "Panthera", "Leopardus", "Mustela", "Martes", "Ursus",
     # ungulados e outros
@@ -76,17 +74,221 @@ negativos_mamiferos = {
     "Tragelaphus", "Lepus", "Manis", "Dasypus", "Balaenoptera",
 }
 
-rng = np.random.default_rng(0)
-
+# define os conjustos rotulados iniciais
+mask_morcego = generos.isin(generos_morcegos).values
 mask_neg_dificil = generos.isin(negativos_mamiferos).values
+mask_oraculo = generos.isin(morcegos_avaliacao).values
 
-# fáceis: nem morcego, nem mamífero conhecido
-resto = np.where(~mask_morcego & ~mask_neg_dificil)[0]
-neg_faceis = rng.choice(resto, size=1500, replace=False)
+print("Positivos:", mask_morcego.sum(), "| Negativos difíceis:", mask_neg_dificil.sum(),
+      "| Oráculo no dataset:", mask_oraculo.sum())
+assert mask_morcego.sum() > 0, "Nenhum positivo encontrado"
 
-y = np.full(len(nomes), -1)
+# negativos fáceis: 1 organismo por gênero, excluindo positivos, negativos difíceis e o oráculo (evita rotular morcego como negativo).
+resto = np.where(~mask_morcego & ~mask_neg_dificil & ~mask_oraculo)[0]
+um_por_genero = (
+    pd.DataFrame({"idx": resto, "genero": grupos[resto]})
+    .groupby("genero")
+    .sample(n=1, random_state=SEED)["idx"]
+    .values
+)
+neg_faceis = rng.choice(
+    um_por_genero, size=min(N_NEG_FACEIS, len(um_por_genero)), replace=False
+)
+
+y = np.full(len(nomes), -1)   # -1 = não rotulado
 y[mask_morcego] = 1
 y[mask_neg_dificil] = 0
 y[neg_faceis] = 0
 
-print("Positivos:", (y == 1).sum(), "| Negativos:", (y == 0).sum(), "| Não rotulados:", (y == -1).sum())
+tipo = np.full(len(nomes), "nao_rotulado", dtype=object)
+tipo[mask_morcego] = "positivo"
+tipo[mask_neg_dificil] = "negativo_dificil"
+tipo[neg_faceis] = "negativo_facil"
+
+idx_rotulado = np.where(y != -1)[0]
+idx_pool = np.where(y == -1)[0]
+print("Rotulados:", len(idx_rotulado), "| Pool:", len(idx_pool))
+print(pd.Series(tipo).value_counts().to_string())
+
+# Validação
+def dividir_validacao(idx_rot, y_all, grp, n_tentativas=100, min_gen_pos_val=2):
+    """Escolhe uma divisão por grupo com positivos e negativos nos dois lados."""
+    melhor = None
+    for s in range(n_tentativas):
+        gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=s)
+        a, b = next(gss.split(idx_rot, y_all[idx_rot], groups=grp[idx_rot]))
+        tr, va = idx_rot[a], idx_rot[b]
+        ok = (
+            (y_all[tr] == 1).any() and (y_all[tr] == 0).any()
+            and (y_all[va] == 1).any() and (y_all[va] == 0).any()
+        )
+        if not ok:
+            continue
+        n_gen_pos_val = len(set(grp[va][y_all[va] == 1]))
+        if melhor is None or n_gen_pos_val > melhor[2]:
+            melhor = (tr, va, n_gen_pos_val)
+        if n_gen_pos_val >= min_gen_pos_val:
+            break
+    if melhor is None:
+        raise RuntimeError("Não foi possível obter validação com as duas classes.")
+    return melhor[0], melhor[1]
+
+idx_treino, idx_val = dividir_validacao(idx_rotulado, y, grupos)
+y_val = y[idx_val]
+
+for nome_c, idx in [("treino", idx_treino), ("validação", idx_val)]:
+    print(nome_c, "| positivos:", (y[idx] == 1).sum(), "| negativos:", (y[idx] == 0).sum())
+assert set(grupos[idx_treino]).isdisjoint(set(grupos[idx_val])), "Gênero em treino e validação"
+
+# funções
+def novo_rf():
+    return RandomForestClassifier(
+        n_estimators=500, min_samples_leaf=2,
+        class_weight="balanced_subsample", n_jobs=-1, random_state=SEED,
+    )
+
+def avaliar(modelo, X, y_true, limiar=0.5, nome=""):
+    proba = modelo.predict_proba(X)[:, 1]
+    pred = (proba >= limiar).astype(int)
+    res = {
+        "modelo": nome,
+        "precisao": precision_score(y_true, pred, zero_division=0),
+        "recall": recall_score(y_true, pred, zero_division=0),
+        "f1": f1_score(y_true, pred, zero_division=0),
+        "auc_pr": average_precision_score(y_true, proba),
+        "auc_roc": roc_auc_score(y_true, proba),
+    }
+    return res, proba, pred
+
+## Modelo base
+rf_base = novo_rf().fit(wpc[idx_treino], y[idx_treino])
+res_base, _, pred_val = avaliar(rf_base, wpc[idx_val], y_val, nome="rf_base")
+print("\nPrevalência de positivos na validação (AUC-PR do acaso):", y_val.mean().round(3))
+print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in res_base.items()})
+print(confusion_matrix(y_val, pred_val))
+print(classification_report(y_val, pred_val, target_names=["nao_morcego", "morcego"],
+                            zero_division=0))
+
+# diagnostico da avalição com os generos de referencia
+p0 = rf_base.predict_proba(wpc[idx_pool])[:, 1]
+df_pool = (
+    pd.DataFrame({"nome": nomes_arr[idx_pool], "genero": grupos[idx_pool], "p_morcego": p0})
+    .sort_values("p_morcego", ascending=False)
+    .reset_index(drop=True)
+)
+
+df_pool["avaliacao"] = df_pool["genero"].isin(morcegos_avaliacao)
+print("\nOrganismos de avaliação no pool:", int(df_pool["avaliacao"].sum()))
+print(df_pool.head(20).to_string())
+print(df_pool[df_pool["avaliacao"]].head(20).to_string())
+
+## Enriquecimento iterativo
+y_atual = y.copy()
+idx_treino_atual = idx_treino.copy()
+pool = idx_pool.copy()
+
+historico, snapshots, aceitos_log = [], {}, []
+melhor_auc, melhor_it = -np.inf, 0
+iter_sem_pos = 0
+
+for it in range(MAX_ITER + 1):
+    # treinar
+    rf = novo_rf().fit(wpc[idx_treino_atual], y_atual[idx_treino_atual])
+
+    # avaliar na validação fixa
+    res, _, _ = avaliar(rf, wpc[idx_val], y_val, nome=f"it{it}")
+
+    # predizer o pool
+    p_pool = rf.predict_proba(wpc[pool])[:, 1]
+    dfp = pd.DataFrame({"idx": pool, "genero": grupos[pool], "p": p_pool})
+
+    # métricas do oráculo
+    ava = dfp[dfp["genero"].isin(morcegos_avaliacao)]
+    top50 = set(dfp.nlargest(50, "p")["genero"])
+    res["avaliacao_p_media"] = ava["p"].mean() if len(ava) else np.nan
+    res["avaliacao_gen_top50"] = len(top50 & morcegos_avaliacao)
+    res["n_pos_treino"] = int((y_atual[idx_treino_atual] == 1).sum())
+    res["n_neg_treino"] = int((y_atual[idx_treino_atual] == 0).sum())
+    historico.append(res)
+    snapshots[it] = (y_atual.copy(), idx_treino_atual.copy(), pool.copy())
+    print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in res.items()})
+
+    # parada por degradação
+    if res["auc_pr"] > melhor_auc:
+        melhor_auc, melhor_it = res["auc_pr"], it
+    elif res["auc_pr"] < melhor_auc - TOL_QUEDA:
+        print(f"Parada: queda de AUC-PR na iteração {it}. Revertendo para {melhor_it}.")
+        break
+    if it == MAX_ITER:
+        break
+
+    # agregar por gênero
+    g = dfp.groupby("genero")["p"].agg(p_med="mean", p_min="min", n="size")
+
+    cand_pos = g[(g.p_med >= LIM_POS) & (g.p_min >= LIM_POS_MIN)].sort_values(
+        "p_med", ascending=False
+    )
+    cand_pos = cand_pos.head(K_POS)
+
+    # negativos: nunca aceitar gênero de morcegos_avaliacao (são morcegos conhecidos)
+    elegiveis_neg = g[(g.p_med <= LIM_NEG) & (~g.index.isin(morcegos_avaliacao))].index.values
+    g_neg = (
+        rng.choice(elegiveis_neg, size=min(K_NEG, len(elegiveis_neg)), replace=False)
+        if len(elegiveis_neg) else np.array([])
+    )
+
+    # revisão
+    print("\nCandidatos a positivo:\n", cand_pos.to_string() if len(cand_pos) else "(nenhum)")
+
+    iter_sem_pos = iter_sem_pos + 1 if cand_pos.empty else 0
+    if (cand_pos.empty and len(g_neg) == 0) or iter_sem_pos >= PACIENCIA:
+        print("Parada: sem novos candidatos a positivo.")
+        break
+
+    # 7. incorporar pseudo-rótulos
+    novos_pos = dfp[dfp["genero"].isin(cand_pos.index)]["idx"].values
+    novos_neg = dfp[dfp["genero"].isin(g_neg)]["idx"].values
+
+    y_atual[novos_pos] = 1
+    y_atual[novos_neg] = 0
+    idx_treino_atual = np.concatenate([idx_treino_atual, novos_pos, novos_neg])
+    pool = np.setdiff1d(pool, np.concatenate([novos_pos, novos_neg]))
+
+    aceitos_log.append({
+        "iter": it,
+        "pos": list(cand_pos.index),
+        "em_avaliacao": [x in morcegos_avaliacao for x in cand_pos.index],
+        "n_neg_generos": len(g_neg),
+    })
+
+## Reverter
+y_final, idx_treino_final, pool_final = snapshots[melhor_it]
+print(f"\nMelhor iteração: {melhor_it} (AUC-PR = {melhor_auc:.3f})")
+
+hist = pd.DataFrame(historico).round(3)
+print(hist.to_string())
+for a in aceitos_log:
+    print(a)
+
+rf_final = novo_rf().fit(wpc[idx_treino_final], y_final[idx_treino_final])
+res_final, _, _ = avaliar(rf_final, wpc[idx_val], y_val, nome="final")
+print("\nModelo final:", {k: (round(v, 3) if isinstance(v, float) else v)
+                          for k, v in res_final.items()})
+
+p_rest = rf_final.predict_proba(wpc[pool_final])[:, 1]
+ranking = (
+    pd.DataFrame({"nome": nomes_arr[pool_final], "genero": grupos[pool_final],
+                  "p_morcego": p_rest})
+    .sort_values("p_morcego", ascending=False)
+    .reset_index(drop=True)
+)
+ranking["avaliacao"] = ranking["genero"].isin(morcegos_avaliacao)
+print(ranking.head(30).to_string())
+
+## Saídas
+hist.to_csv("historico_enriquecimento.csv", index=False)
+ranking.to_csv("ranking_pool_final.csv", index=False)
+pd.DataFrame({"nome": nomes_arr, "genero": grupos, "rotulo": y_final}).to_csv(
+    "rotulos_finais.csv", index=False
+)
+print("\nArquivos salvos: historico_enriquecimento.csv, ranking_pool_final.csv, rotulos_finais.csv")
